@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import fcntl
 import html
 import json
@@ -91,6 +92,8 @@ _JS = """
   if (next) next.addEventListener('click', () => { document.body.classList.remove('grid-mode'); show(cur + 1); });
   if (grid) grid.addEventListener('click', () => document.body.classList.toggle('grid-mode'));
   document.addEventListener('keydown', e => {
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA') return;
     if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); document.body.classList.remove('grid-mode'); show(cur + 1); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); document.body.classList.remove('grid-mode'); show(cur - 1); }
     else if (e.key === 'g' || e.key === 'G') { document.body.classList.toggle('grid-mode'); }
@@ -98,6 +101,9 @@ _JS = """
   show(0);
 })();
 """
+
+_STR_KEYS = ("nav_label", "eyebrow", "title", "subtitle", "mvp_tag", "status", "diagram_svg", "screen_url", "mockup_html")
+_INT_KEYS = ("diagram_height", "mockup_height")
 
 
 def _now_utc() -> str:
@@ -118,6 +124,47 @@ def _srcdoc(body_html: str, *, bg: str = "#faf8f4", center: bool = False) -> str
     return html.escape(doc, quote=True)
 
 
+def _coerce_cards(raw_cards: Any, *, version: int) -> list[dict[str, Any]]:
+    if not isinstance(raw_cards, list):
+        raise TypeError("cards_must_be_list")
+    out: list[dict[str, Any]] = []
+    for c in raw_cards:
+        if not isinstance(c, dict):
+            raise TypeError("each_card_must_be_object")
+        item: dict[str, Any] = {
+            "tag": str(c.get("tag") or ""),
+            "title": str(c.get("title") or ""),
+            "body": str(c.get("body") or ""),
+        }
+        if bool(c.get("changed")):
+            item["updated_in_version"] = version
+        elif isinstance(c.get("updated_in_version"), int):
+            item["updated_in_version"] = int(c["updated_in_version"])
+        out.append(item)
+    return out
+
+
+def _coerce_bullets(raw_bullets: Any) -> list[str]:
+    if not isinstance(raw_bullets, list):
+        raise TypeError("bullets_must_be_list")
+    return [str(b) for b in raw_bullets]
+
+
+def _coerce_int(val: Any, name: str, *, default: int) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int):
+        try:
+            coerced = int(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid_int_{name}") from exc
+    else:
+        coerced = val
+    if coerced < 80 or coerced > 2000:
+        raise ValueError(f"out_of_range_{name}")
+    return coerced
+
+
 @contextmanager
 def _deck_lock(path: Path) -> Iterator[None]:
     lp = path.with_suffix(path.suffix + ".lock")
@@ -134,20 +181,26 @@ def _atomic_write_text(path: Path, text: str, *, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_p = Path(tmp_name)
+    closed = False
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            closed = True
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_p, path)
     except BaseException:
+        if not closed:
+            os.close(fd)
         tmp_p.unlink(missing_ok=True)
         raise
 
 
 def init_deck(seed: dict[str, Any]) -> dict[str, Any]:
-    """Create a v1 Living Product Vision Deck contract from a structured seed."""
+    """Create a v1 Living Product Vision Deck contract from a validated seed."""
+    if not isinstance(seed, dict):
+        raise TypeError("seed_must_be_object")
     prog = str(seed.get("program") or "").strip().upper()
     title = str(seed.get("title") or "").strip()
     raw_slides = seed.get("slides")
@@ -159,8 +212,8 @@ def init_deck(seed: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(sl, dict):
             raise TypeError(f"invalid_slide_at_{idx}")
         sid = str(sl.get("id") or f"slide-{idx:02d}").strip()
-        if sid in seen_ids:
-            raise ValueError(f"duplicate_slide_id:{sid}")
+        if not sid or sid in seen_ids:
+            raise ValueError(f"duplicate_or_empty_slide_id:{sid}")
         seen_ids.add(sid)
         slides.append({
             "id": sid,
@@ -170,13 +223,13 @@ def init_deck(seed: dict[str, Any]) -> dict[str, Any]:
             "subtitle": str(sl.get("subtitle") or ""),
             "mvp_tag": str(sl.get("mvp_tag") or ""),
             "status": str(sl.get("status") or "planned"),
-            "bullets": [str(b) for b in (sl.get("bullets") or [])],
-            "cards": [c for c in (sl.get("cards") or []) if isinstance(c, dict)],
+            "bullets": _coerce_bullets(sl.get("bullets") or []),
+            "cards": _coerce_cards(sl.get("cards") or [], version=1),
             "diagram_svg": str(sl.get("diagram_svg") or ""),
-            "diagram_height": int(sl.get("diagram_height") or 260),
+            "diagram_height": _coerce_int(sl.get("diagram_height"), "diagram_height", default=260),
             "screen_url": str(sl.get("screen_url") or ""),
             "mockup_html": str(sl.get("mockup_html") or ""),
-            "mockup_height": int(sl.get("mockup_height") or 460),
+            "mockup_height": _coerce_int(sl.get("mockup_height"), "mockup_height", default=460),
             "change_note": "",
             "introduced_version": 1,
             "updated_in_version": 1,
@@ -212,56 +265,112 @@ def revise_deck(
     changes: list[dict[str, Any]],
     slide_updates: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Increment deck version (vN -> vN+1), apply slide updates, tag changed slides, and log the revision."""
+    """Validate completely on a copy before mutating; derive UPDATED badges from real diffs only."""
     if not sprint_label.strip() or not summary.strip():
         raise ValueError("revision_requires_sprint_label_and_summary")
-    if not changes and not slide_updates:
-        raise ValueError("revision_requires_changes_or_slide_updates")
-    new_ver = int(deck.get("version") or 1) + 1
-    slides_by_id = {str(s["id"]): s for s in deck["slides"]}
-    updatable_keys = ("title", "subtitle", "mvp_tag", "status", "bullets", "cards", "diagram_svg", "diagram_height", "screen_url", "mockup_html", "mockup_height", "nav_label", "eyebrow")
-    for sid, patch in (slide_updates or {}).items():
-        if sid not in slides_by_id or not isinstance(patch, dict):
-            raise ValueError(f"unknown_slide_id:{sid}")
-        target = slides_by_id[sid]
-        for k in updatable_keys:
-            if k in patch:
-                target[k] = patch[k]
-        target["updated_in_version"] = new_ver
-        if patch.get("change_note"):
-            target["change_note"] = str(patch["change_note"])
+    if not isinstance(changes, list):
+        raise TypeError("changes_must_be_list")
+    if slide_updates is not None and not isinstance(slide_updates, dict):
+        raise TypeError("slide_updates_must_be_object")
 
+    work = copy.deepcopy(deck)
+    new_ver = int(work.get("version") or 1) + 1
+    slides_by_id = {str(s["id"]): s for s in work["slides"]}
+
+    # Validate & normalize explicit changes first (zero silent skips or unknown slide_id typos).
     norm_changes: list[dict[str, str]] = []
+    explicit_change_slides: set[str] = set()
     for ch in changes:
         if not isinstance(ch, dict):
-            continue
-        sid = str(ch.get("slide_id") or "")
-        before = str(ch.get("before") or "")
-        after = str(ch.get("after") or "")
-        reason = str(ch.get("reason") or "")
+            raise TypeError("each_change_must_be_object")
+        sid = str(ch.get("slide_id") or "").strip()
+        if sid and sid not in slides_by_id:
+            raise ValueError(f"unknown_slide_id_in_changes:{sid}")
+        reason = str(ch.get("reason") or "").strip()
         if not reason:
             raise ValueError("each_change_requires_reason")
-        norm_changes.append({"slide_id": sid, "before": before, "after": after, "reason": reason})
-        if sid in slides_by_id:
-            slides_by_id[sid]["updated_in_version"] = new_ver
-            if not slides_by_id[sid].get("change_note"):
-                slides_by_id[sid]["change_note"] = f"{before} → {after} ({reason})" if before else f"{after} ({reason})"
+        norm_changes.append({
+            "slide_id": sid, "before": str(ch.get("before") or ""),
+            "after": str(ch.get("after") or ""), "reason": reason,
+        })
+        if sid:
+            explicit_change_slides.add(sid)
 
-    deck["version"] = new_ver
-    deck["current_sprint_label"] = sprint_label.strip()
-    deck["updated_at"] = _now_utc()
-    deck.setdefault("revisions", []).append({
+    # Validate & apply slide_updates only when values actually differ.
+    touched_slides: set[str] = set()
+    explicit_notes: dict[str, str] = {}
+    for sid, patch in (slide_updates or {}).items():
+        if sid not in slides_by_id:
+            raise ValueError(f"unknown_slide_id:{sid}")
+        if not isinstance(patch, dict):
+            raise TypeError(f"invalid_slide_patch:{sid}")
+        target = slides_by_id[sid]
+        changed_fields: list[str] = []
+        for k in _STR_KEYS:
+            if k in patch:
+                new_val = str(patch[k] or "")
+                if target.get(k) != new_val:
+                    target[k] = new_val
+                    changed_fields.append(k)
+        for k in _INT_KEYS:
+            if k in patch:
+                new_int = _coerce_int(patch[k], k, default=260)
+                if target.get(k) != new_int:
+                    target[k] = new_int
+                    changed_fields.append(k)
+        if "bullets" in patch:
+            new_b = _coerce_bullets(patch["bullets"])
+            if target.get("bullets") != new_b:
+                target["bullets"] = new_b
+                changed_fields.append("bullets")
+        if "cards" in patch:
+            new_c = _coerce_cards(patch["cards"], version=new_ver)
+            if target.get("cards") != new_c:
+                target["cards"] = new_c
+                changed_fields.append("cards")
+        if changed_fields:
+            touched_slides.add(sid)
+            if patch.get("change_note"):
+                explicit_notes[sid] = str(patch["change_note"]).strip()
+            if sid not in explicit_change_slides:
+                norm_changes.append({
+                    "slide_id": sid, "before": "",
+                    "after": f"Updated fields: {', '.join(changed_fields)}",
+                    "reason": explicit_notes.get(sid) or summary.strip(),
+                })
+
+    if not norm_changes and not touched_slides:
+        raise ValueError("revision_has_no_effective_changes")
+
+    # Clear stale change notes on all touched/referenced slides before applying current version notes.
+    all_updated = touched_slides | explicit_change_slides
+    for sid in all_updated:
+        sl = slides_by_id[sid]
+        sl["updated_in_version"] = new_ver
+        sl["change_note"] = explicit_notes.get(sid, "")
+        if not sl["change_note"]:
+            first = next((c for c in norm_changes if c["slide_id"] == sid), None)
+            if first:
+                sl["change_note"] = f"{first['before']} → {first['after']} ({first['reason']})" if first["before"] else f"{first['after']} ({first['reason']})"
+
+    work["version"] = new_ver
+    work["current_sprint_label"] = sprint_label.strip()
+    work["updated_at"] = _now_utc()
+    work.setdefault("revisions", []).append({
         "version": new_ver,
         "sprint_label": sprint_label.strip(),
         "summary": summary.strip(),
         "changes": norm_changes,
         "timestamp_utc": _now_utc(),
     })
+    # Commit validated copy back into caller's dict in place.
+    deck.clear()
+    deck.update(work)
     return deck
 
 
 def render_deck_html(deck: dict[str, Any]) -> str:
-    """Render a self-contained interactive HTML5 slide deck with version-change highlights."""
+    """Render a self-contained interactive HTML5 slide deck with version-scoped change highlights."""
     ver = int(deck.get("version") or 1)
     slides = list(deck.get("slides") or [])
     revs = list(deck.get("revisions") or [])
@@ -290,7 +399,7 @@ def render_deck_html(deck: dict[str, Any]) -> str:
         if sl.get("cards"):
             c_html = []
             for c in sl["cards"]:
-                c_changed = bool(c.get("changed"))
+                c_changed = ver > 1 and int(c.get("updated_in_version") or 1) == ver
                 c_cls = "card changed-card" if c_changed else "card"
                 c_badge = f' <span class="pill warn">UPDATED v{ver}</span>' if c_changed else ""
                 c_tag = f'<div class="eyebrow">{_esc(c.get("tag"))}</div>' if c.get("tag") else ""
@@ -302,15 +411,15 @@ def render_deck_html(deck: dict[str, Any]) -> str:
             body_parts.append(f'<ul class="bullets">{li}</ul>')
 
         if sl.get("diagram_svg"):
-            dh = int(sl.get("diagram_height") or 260)
+            dh = _coerce_int(sl.get("diagram_height"), "diagram_height", default=260)
             body_parts.append(
                 f'<div style="margin-top:14px"><iframe class="svg-frame" sandbox="" srcdoc="{_srcdoc(str(sl["diagram_svg"]), bg="#121722", center=True)}" '
                 f'title="{_esc(sl.get("title"), "Diagram")}" style="height:{dh}px"></iframe></div>'
             )
 
         if sl.get("mockup_html"):
-            mh = int(sl.get("mockup_height") or 460)
-            surl = _esc(sl.get("screen_url") or "http://sov-apps:8091/")
+            mh = _coerce_int(sl.get("mockup_height"), "mockup_height", default=460)
+            surl = _esc(sl.get("screen_url") or "/")
             body_parts.append(
                 f'<div class="browser-frame"><div class="browser-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>'
                 f'<span class="url-box">{surl}</span></div>'
@@ -326,11 +435,11 @@ def render_deck_html(deck: dict[str, Any]) -> str:
             f'{"".join(body_parts)}</section>'
         )
 
-    # Final Slide: Living Evolution Log (v1 -> vN)
     evo_idx = len(slides)
     nav_btns.append(f'<button class="nav-btn{" changed" if ver > 1 else ""}" data-idx="{evo_idx}">Evolution Log (v{ver})</button>')
     rev_rows: list[str] = []
     for rv in reversed(revs):
+        rver = int(rv.get("version") or 1)
         ch_list = rv.get("changes") or []
         if ch_list:
             ch_html = "".join(
@@ -339,10 +448,12 @@ def render_deck_html(deck: dict[str, Any]) -> str:
                 f'<strong>After:</strong> {_esc(c.get("after"))}<br><span class="muted">Why: {_esc(c.get("reason"))}</span></div>'
                 for c in ch_list
             )
-        else:
+        elif rver == 1:
             ch_html = '<span class="muted">Baseline product vision established.</span>'
+        else:
+            ch_html = '<span class="muted">(No field-level diff recorded.)</span>'
         rev_rows.append(
-            f'<tr><td><span class="pill accent">v{_esc(rv.get("version"))}</span></td>'
+            f'<tr><td><span class="pill accent">v{rver}</span></td>'
             f'<td><strong>{_esc(rv.get("sprint_label"))}</strong><br><span class="muted">{_esc(str(rv.get("timestamp_utc") or "")[:19])}Z</span></td>'
             f'<td>{_esc(rv.get("summary"))}</td><td>{ch_html}</td></tr>'
         )
@@ -400,20 +511,23 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "init":
-        dpath = Path(args.deck_out)
+        dpath, hpath = Path(args.deck_out), Path(args.html_out)
         seed = json.loads(Path(args.seed).read_text(encoding="utf-8"))
         deck = init_deck(seed)
+        rendered = render_deck_html(deck)
         with _deck_lock(dpath):
             if dpath.exists() and not args.overwrite:
                 raise FileExistsError(f"deck_already_exists:{dpath}")
+            _atomic_write_text(hpath, rendered)
             _atomic_write_text(dpath, json.dumps(deck, indent=2) + "\n")
-        _atomic_write_text(Path(args.html_out), render_deck_html(deck))
         print(json.dumps({"ok": True, "deck": args.deck_out, "html": args.html_out, "version": deck["version"], "slides": len(deck["slides"]) + 1}))
         return 0
 
     if args.cmd == "revise":
-        dpath = Path(args.deck)
+        dpath, hpath = Path(args.deck), Path(args.html_out)
         rev_data = json.loads(Path(args.revision_json).read_text(encoding="utf-8"))
+        if not isinstance(rev_data, dict):
+            raise TypeError("revision_json_must_be_object")
         with _deck_lock(dpath):
             deck = json.loads(dpath.read_text(encoding="utf-8"))
             revise_deck(
@@ -423,13 +537,17 @@ def main(argv: list[str] | None = None) -> int:
                 changes=rev_data.get("changes") or [],
                 slide_updates=rev_data.get("slide_updates"),
             )
+            rendered = render_deck_html(deck)
+            _atomic_write_text(hpath, rendered)
             _atomic_write_text(dpath, json.dumps(deck, indent=2) + "\n")
-        _atomic_write_text(Path(args.html_out), render_deck_html(deck))
         print(json.dumps({"ok": True, "deck": args.deck, "html": args.html_out, "version": deck["version"], "revisions": len(deck["revisions"])}))
         return 0
 
-    deck = json.loads(Path(args.deck).read_text(encoding="utf-8"))
-    _atomic_write_text(Path(args.html_out), render_deck_html(deck))
+    dpath, hpath = Path(args.deck), Path(args.html_out)
+    with _deck_lock(dpath):
+        deck = json.loads(dpath.read_text(encoding="utf-8"))
+        rendered = render_deck_html(deck)
+        _atomic_write_text(hpath, rendered)
     print(json.dumps({"ok": True, "html": args.html_out, "version": deck["version"]}))
     return 0
 
