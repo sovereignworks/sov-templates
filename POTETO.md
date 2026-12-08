@@ -20,6 +20,14 @@ Adapted from Lauren Tan (`@poteto`) harness-engineering principles and extended 
 | **P10** | **Spend Tokens on Verification, Not Abstract Review** | Reserve human review for intent, taste, and trust boundaries (approved via **Pre-Sprint HTML5 Explainers**). Require every blocking automated review finding to cite AC + a concrete failing run/repro; shift token budget from abstract diff debates to live runtime Oracle probing. | AC-grounded evidence-only review + Pre/Post HTML5 Approval & Evidence Bundles |
 | **P11** | **AI-Operable by Design (Deterministic Core on Rails)** | Future apps are **operated** by interactive frontier AIs, never rewritten by them. Every app exposes a **deterministic MCP/REST Control Plane on hard rails** enforcing valid step order and **role-separated human trust gates** (the AI `cockpit` token can propose approvals, while only a separate `human` token — via out-of-band browser confirmation or `sov-control-approve` — can confirm sprint starts and Living Oracle resolutions), paired with a lean portable `SKILL.md` and visual HTML5/Web views. | `sov-control` state-machine-on-rails + role-separated `cockpit`/`human` MCP token guards |
 
+## Living Product Vision Deck (Big-Picture Sign-Off Artifact)
+
+Every SovereignWorks product maintains a repeatable **Living Product Vision Slide Deck (`v1 → vN`)** alongside its sprint artifacts (all served read-only in the `sov-control` HTML5 Gallery):
+
+- `sov-product-deck init --seed <deck_seed.json> --deck-out /var/lib/sovworks/qa/decks/<prog>.json --html-out /var/lib/sovworks/qa/bundles/<prog>-vision-deck.html`
+- Generated right after Big Chungus so the human can sign off on the **entire final product vision** (MVP roadmap, architecture diagram, and sandboxed UI mockups of every major screen of the finished app) before Sprint 1.
+- After every sprint negotiation or pipeline Stage 8 backlog re-evaluation, `sov-product-deck revise` increments `vN → vN+1`, tags slides with real diffs as `UPDATED IN vN`, and appends a diff entry to the **Living Evolution Log** slide so big-picture changes are always transparent.
+
 ## Living Oracle Approval-by-Artifact Workflow (4-Phase Standard Process on Rails)
 
 Every sprint in every SovWorks product is enforced on hard rails by `sov-control` across 4 phases:
