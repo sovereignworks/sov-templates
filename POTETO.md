@@ -1,0 +1,26 @@
+# SovWorks Poteto Principles (Canonical Standard P1–P10)
+
+Adapted from Lauren Tan (`@poteto`) harness-engineering principles for **SovWorks Core** (`sov-qa`, `sov-agent`, `sov-agile`, `sov-templates`) and **every product repository built by SovWorks**.
+
+> **Core Thesis:** High autonomous throughput is a consequence of **trust**, and trust comes from pushing judgment up out of prompts into **deterministic code, static analysis, real tests, and live runtime evidence**.
+
+## The 10 Principles & Required Enforcers
+
+| ID | Principle | Non-Negotiable Standard | Highest Deterministic Enforcer |
+|---|---|---|---|
+| **P1** | **Determinism First (Trust Pyramid)** | Order every quality invariant from most reliable to least: `Architecture/Types → Static Lint/Boundaries → Automated Tests → Live Runtime Verification → Formal Statechart → Prose/Review (last)`. Any prose rule without a code enforcer is tracked as debt. | `AGENTS.md` Rule-to-Enforcer table enforced by CI |
+| **P2** | **Shape the Codebase & Garden** | Make the nearest example the right example. Parse external inputs at boundaries into typed models, make illegal states unrepresentable, enforce module boundaries, delete dead code & legacy APIs in one wave (no compatibility shims). | Strict typing + `tach check` (`tach.toml` protected) + `vulture` |
+| **P3** | **Every Correction Becomes a Check** | Every confirmed live bug or repeated review finding (2+ occurrences) lands as a deterministic check — type, custom lint with actionable fix text, regression test, or Hypothesis property — never just another sentence in a prompt. | Regression/property test + lint rule in the same PR |
+| **P4** | **Prose Is a Liability; Eval What Remains** | Treat `AGENTS.md`, `skills/*.md`, and comments as hypotheses that cost tokens and rot. Keep skills lean, remove unreferenced skills, and ablate surviving prose with blinded evals (`sov-eval --ablate`). | `sov-eval --ablate` + skill reference audit |
+| **P5** | **Static Analysis as Zero-Token Universal Gate** | Strict typing (`pyright`/`tsc`), linting (`ruff`), import boundaries (`tach`), and dead-code detection (`vulture`) run identically locally and in CI on every PR in seconds. | CI required check on `sovworks-private` runners |
+| **P6** | **Testing Portfolio & Tests That Are Tested** | Prefer real-boundary integration/E2E tests (real PG17, real HTTP, real Playwright) over mocks; back invariants with `Hypothesis` property tests, AST test-integrity checks (`test_gate`), red-then-green (`red_green`), and targeted `mutmut` mutation testing. | Real DB/HTTP/Playwright + `test_gate` + `red_green` + `Hypothesis` + `mutmut` |
+| **P7** | **Runtime Verification & Review by Artifact** | Never trust a diff alone. Boot the real app, exercise authenticated user flows (HTTP + Playwright Chromium), freeze flake-checked 0-token replay plans, and present visual **HTML5 Evidence Bundles** (screenshots, transcripts, gate scorecards) comparing **Expected vs. Actual**. | Pre-Sprint HTML5 Explainer + Live Authenticated Oracle + Post-Sprint HTML5 Evidence Bundle |
+| **P8** | **Formal Methods & Statecharts (Tempered)** | Model core lifecycles explicitly in `specs/statechart.md` (and TLA+ for critical concurrent/pipeline state machines) and pair them with conformance tests so code never silently drifts from the model. | `specs/statechart.md` + state-machine conformance tests |
+| **P9** | **Fix the Inner Loop Before Automating the Outer Loop** | Keep inner-loop checks fast, hermetic, and identical locally and on local `sov-ci` runners (0 hosted minutes), with short-lived branches, Merge Queue, deploy provenance receipts, and DORA metrics (`sov-metrics`) as signals (not targets). | `sov-ci` + `provenance.json` + `sov-metrics` |
+| **P10** | **Spend Tokens on Verification, Not Abstract Review** | Reserve human review for intent, taste, and trust boundaries (approved via **Pre-Sprint HTML5 Explainers**). Require every blocking automated review finding to cite AC + a concrete failing run/repro; shift token budget from abstract diff debates to live runtime Oracle probing. | AC-grounded evidence-only review + Pre/Post HTML5 Approval & Evidence Bundles |
+
+## Approval-by-Artifact Workflow (Pre-Sprint → Post-Sprint)
+
+1. **Before Sprint (Human Intent Approval):** Generate a self-contained **Pre-Sprint HTML5 Explainer** (`sov-sprint-bundle pre ...`) showing interactive UI mockups of every screen to be built, the data/API/statechart contract, and the exact **Expected Oracle Verification Checklist**. The human approves intent and visual taste before a single story runs.
+2. **During Sprint (Autonomous Inner/Outer Loop):** Authors implement stories in `bwrap` workspaces, local + `sov-ci` deterministic gates enforce P1–P6, AC-grounded cross-family review verifies correctness, `ship_pr` deploys live + smokes, and the **authenticated live Oracle** probes real HTTP + Playwright flows and freezes 0-token regression checks.
+3. **After Sprint (Expected vs. Actual Evidence Check):** Generate the **Post-Sprint HTML5 Evidence Bundle** (`sov-sprint-bundle post ...`) placing the Pre-Sprint Expected Contract side-by-side with **actual live Playwright screenshots**, authenticated HTTP transcripts, CI gate results, frozen 0-token replay tables, and Lunduke bugs caught/fixed.
