@@ -19,8 +19,18 @@ Adapted from Lauren Tan (`@poteto`) harness-engineering principles for **SovWork
 | **P9** | **Fix the Inner Loop Before Automating the Outer Loop** | Keep inner-loop checks fast, hermetic, and identical locally and on local `sov-ci` runners (0 hosted minutes), with short-lived branches, Merge Queue, deploy provenance receipts, and DORA metrics (`sov-metrics`) as signals (not targets). | `sov-ci` + `provenance.json` + `sov-metrics` |
 | **P10** | **Spend Tokens on Verification, Not Abstract Review** | Reserve human review for intent, taste, and trust boundaries (approved via **Pre-Sprint HTML5 Explainers**). Require every blocking automated review finding to cite AC + a concrete failing run/repro; shift token budget from abstract diff debates to live runtime Oracle probing. | AC-grounded evidence-only review + Pre/Post HTML5 Approval & Evidence Bundles |
 
-## Approval-by-Artifact Workflow (Pre-Sprint → Post-Sprint)
+## Living Oracle Approval-by-Artifact Workflow (Standard Sprint Process)
 
-1. **Before Sprint (Human Intent Approval):** Generate a self-contained **Pre-Sprint HTML5 Explainer** (`sov-sprint-bundle --mode pre --spec <spec.json> --out <out.html>`) showing sandboxed UI mockups of every screen to be built, the data/API/statechart contract, and the exact **Expected Oracle Verification Checklist**. The human approves intent and visual taste before a single story runs.
-2. **During Sprint (Autonomous Inner/Outer Loop):** Authors implement stories in `bwrap` workspaces, local + `sov-ci` deterministic gates enforce P1–P6, AC-grounded cross-family review verifies correctness, `ship_pr` deploys live + smokes, and the **authenticated live Oracle** probes real HTTP + Playwright flows and freezes 0-token regression checks.
-3. **After Sprint (Expected vs. Actual Evidence Check):** Generate the **Post-Sprint HTML5 Evidence Bundle** (`sov-sprint-bundle --mode post --evidence-root <dir> --spec <spec.json> --out <out.html>`) placing the Pre-Sprint Expected Contract side-by-side with **actual live Playwright screenshots**, authenticated HTTP transcripts, CI gate results, frozen 0-token replay tables, and Lunduke bugs caught/fixed.
+Every sprint in every SovWorks product follows this repeatable 3-stage **Living Oracle** lifecycle:
+
+1. **Before Sprint — Pre-Sprint Approval HTML5 + Living Oracle Contract `v1`:**
+   `sov-living-oracle init --seed <sprint_seed.json> --contract-out /var/lib/sovworks/qa/oracles/<prog>-<sprint>.json --html-out /var/lib/sovworks/qa/bundles/<prog>-<sprint>-pre.html`
+   Generates sandboxed HTML5 UI mockups of every screen to be built, the story/API/statechart scope, and version `v1` of the **Living Oracle Contract** (`ORC-01`, `ORC-02`, ...). The human approves intent and visual taste before starting the sprint.
+2. **During Build — Live Evaluation & Auditable Oracle Amendments:**
+   As each story deploys live, `sov-qa` evaluates the active Living Oracles against the live app (`--oracle-contract` + `--uat-auth-file`).
+   - If the **app code** is wrong → file a Lunduke feedback story, fix the code, re-verify.
+   - If an **Oracle assumption itself** was wrong or an edge case was discovered → record a structured **Living Oracle Amendment** (`add` | `amend` | `deprecate`) with `before`, `after`, `reason`, and `evidence` (incrementing `v1 → vN`).
+   - **Anti-Gaming Rule:** Agents can never silently delete or weaken a pre-sprint Oracle. Any `relaxed` or `deprecated` amendment is mechanically flagged `needs_human_review: true` (`NEEDS SIGN-OFF`).
+3. **After Sprint — Post-Sprint HTML5 After-Action Report:**
+   `sov-living-oracle after-action --contract <contract.json> --evidence-json <evidence.json> --evidence-root <dir> --html-out /var/lib/sovworks/qa/bundles/<prog>-<sprint>-after-action.html`
+   Renders Expected vs. Actual live Playwright screenshots, deterministic gate & Living Oracle evaluation results, Lunduke defects caught/fixed, and the full **Living Oracle Amendments Diff Table** (`Before v1 → After vN`) highlighting any check requiring human sign-off.
