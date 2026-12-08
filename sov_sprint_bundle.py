@@ -98,10 +98,15 @@ def _embed_image(path: str | Path, *, evidence_root: Path | None = None) -> str:
         fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return ""
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > _MAX_IMAGE_BYTES:
+            os.close(fd)
             return ""
+    except OSError:
+        os.close(fd)
+        return ""
+    with os.fdopen(fd, "rb") as handle:
         raw = handle.read(_MAX_IMAGE_BYTES + 1)
     if len(raw) > _MAX_IMAGE_BYTES:
         return ""
@@ -130,6 +135,37 @@ def render_bundle(spec: dict, *, evidence_root: Path | None = None) -> str:
 
     sections: list[str] = []
 
+    overview = spec.get("overview")
+    if isinstance(overview, dict) and (overview.get("summary") or overview.get("highlights")):
+        hl_cards = "".join(
+            f'<div class="card"><div class="eyebrow">{_esc(h.get("story"))}</div>'
+            f'<h3 style="margin-top:4px">{_esc(h.get("headline"))}</h3>'
+            f'<p class="muted" style="margin:0">{_esc(h.get("plain_english"))}</p></div>'
+            for h in (overview.get("highlights") or [])
+        )
+        summary_p = f'<p style="font-size:15px;margin:0 0 14px">{_esc(overview.get("summary"))}</p>' if overview.get("summary") else ""
+        sections.append(f'<h2>In Plain English: What This Sprint Does</h2>{summary_p}<div class="grid">{hl_cards}</div>')
+
+    diagrams = spec.get("diagrams") or []
+    if diagrams:
+        dcards = []
+        for d in diagrams:
+            svg_doc = html.escape(
+                "<!doctype html><html><head>"
+                "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:\">"
+                "</head><body style='margin:0;background:#131722;display:flex;align-items:center;justify-content:center;min-height:100vh'>"
+                f"{d.get('svg') or ''}</body></html>",
+                quote=True,
+            )
+            h_px = int(d.get("height") or 240)
+            dcards.append(
+                f'<div class="card"><h3>{_esc(d.get("title"))}</h3>'
+                f'<p class="muted" style="margin:0 0 10px">{_esc(d.get("caption"))}</p>'
+                f'<iframe sandbox="" srcdoc="{svg_doc}" title="{_esc(d.get("title"), "Diagram")}" '
+                f'style="width:100%;height:{h_px}px;border:1px solid var(--border);border-radius:8px;background:#131722"></iframe></div>'
+            )
+        sections.append(f'<h2>Visual Architecture &amp; User Flow</h2><div class="grid">{"".join(dcards)}</div>')
+
     screens = spec.get("screens") or []
     if screens:
         if mode == "pre":
@@ -142,7 +178,9 @@ def render_bundle(spec: dict, *, evidence_root: Path | None = None) -> str:
                 url = _esc(scr.get("url"), "http://sov-apps:8091/")
                 caption = _esc(scr.get("caption"))
                 srcdoc = html.escape(
-                    f"<!doctype html><html><body style='margin:0'>{scr.get('mockup_html') or ''}</body></html>",
+                    "<!doctype html><html><head>"
+                    "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:\">"
+                    f"</head><body style='margin:0'>{scr.get('mockup_html') or ''}</body></html>",
                     quote=True,
                 )
                 panels.append(
@@ -206,6 +244,29 @@ def render_bundle(spec: dict, *, evidence_root: Path | None = None) -> str:
             )
         heading = "Expected Oracle Verification Contract (Post-Sprint Evaluator Checklist)" if mode == "pre" else "Deterministic Gate & Live Oracle Verification Results"
         sections.append(f'<h2>{heading}</h2><div class="card"><ul class="check-list">{"".join(items)}</ul></div>')
+
+    amendments = spec.get("oracle_amendments") or []
+    if amendments:
+        arows = []
+        for am in amendments:
+            action = str(am.get("action") or "amend").lower()
+            direction = str(am.get("direction") or ("deprecated" if action == "deprecate" else action)).lower()
+            needs_review = (am.get("needs_human_review") is True) or direction in ("relaxed", "deprecated") or action in ("amend", "deprecate")
+            tone = "bad" if direction == "deprecated" else ("warn" if needs_review else "ok")
+            flag = '<span class="pill warn">NEEDS SIGN-OFF</span>' if needs_review else '<span class="pill ok">ADDED</span>'
+            before_txt = json.dumps(am["before"], sort_keys=True) if isinstance(am.get("before"), (dict, list)) else str(am.get("before") or "—")
+            after_txt = json.dumps(am["after"], sort_keys=True) if isinstance(am.get("after"), (dict, list)) else str(am.get("after") or "—")
+            arows.append(
+                f"<tr><td><code>{_esc(am.get('oracle_id'))}</code><div class='muted'>v{_esc(am.get('from_version'), '?')}→v{_esc(am.get('to_version'), '?')}</div></td>"
+                f"<td><span class='pill {tone}'>{_esc(direction.upper())}</span><div style='margin-top:6px'>{flag}</div></td>"
+                f"<td><strong>Before:</strong> <code>{_esc(before_txt)}</code><br><strong>After:</strong> <code>{_esc(after_txt)}</code></td>"
+                f"<td><strong>{_esc(am.get('reason'))}</strong><div class='muted'>{_esc(am.get('evidence'))}</div></td></tr>"
+            )
+        sections.append(
+            "<h2>Living Oracle Amendments (Changes During Build)</h2>"
+            "<table><thead><tr><th>Oracle ID</th><th>Change &amp; Review</th><th>Before → After</th><th>Reason &amp; Evidence</th></tr></thead>"
+            f"<tbody>{''.join(arows)}</tbody></table>"
+        )
 
     callouts = spec.get("callouts") or []
     if callouts:
