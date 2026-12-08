@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import os
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,18 +18,43 @@ from sov_sprint_bundle import render_bundle
 
 VALID_ACTIONS = frozenset({"add", "amend", "deprecate"})
 VALID_DIRECTIONS = frozenset({"added", "tightened", "relaxed", "deprecated"})
-REVIEW_REQUIRED_DIRECTIONS = frozenset({"relaxed", "deprecated"})
+MUTABLE_KEYS = ("name", "detail", "check", "kind", "story_code")
+SNAPSHOT_KEYS = (*MUTABLE_KEYS, "status")
 
 
 def _now_utc() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _atomic_write_json(path: Path, payload: dict) -> None:
+@contextmanager
+def _contract_lock(contract_path: Path):
+    lock_path = contract_path.with_suffix(contract_path.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
 def load_contract(path: str | Path) -> dict:
@@ -44,6 +73,8 @@ def init_contract(
     stories: list[dict],
     oracles: list[dict],
     screens: list[dict] | None = None,
+    overview: dict | None = None,
+    diagrams: list[dict] | None = None,
     callouts: list[dict] | None = None,
     uat_url: str = "",
 ) -> dict:
@@ -73,6 +104,8 @@ def init_contract(
         "status": "proposed",
         "created_at": _now_utc(),
         "stories": stories,
+        "overview": overview or {},
+        "diagrams": diagrams or [],
         "screens": screens or [],
         "callouts": callouts or [],
         "oracles": normalized_oracles,
@@ -95,8 +128,9 @@ def apply_amendment(
 ) -> dict:
     """Apply an auditable, anti-gaming amendment to a Living Oracle Contract.
 
-    Any relaxation or deprecation is NEVER silent: it sets needs_human_review=True and preserves
-    the exact before/after state for the After-Action Report.
+    Anti-gaming rule: NEVER trust self-declared direction alone. Any `amend` or `deprecate`
+    on an existing oracle (especially baseline v1 or any change to `check`) mechanically sets
+    `needs_human_review=True` and snapshots the full mutable key set before and after.
     """
     act = action.strip().lower()
     dirn = direction.strip().lower()
@@ -104,11 +138,13 @@ def apply_amendment(
         raise ValueError(f"invalid_amendment_action:{act}")
     if dirn not in VALID_DIRECTIONS:
         raise ValueError(f"invalid_amendment_direction:{dirn}")
+    if act == "amend" and dirn == "added":
+        raise ValueError("amend_action_cannot_use_added_direction")
     if not reason.strip() or not evidence.strip():
         raise ValueError("amendment_requires_reason_and_evidence")
-    if act == "deprecate" and dirn != "deprecated":
+    if act == "deprecate":
         dirn = "deprecated"
-    if act == "add" and dirn != "added":
+    elif act == "add":
         dirn = "added"
 
     from_ver = int(contract.get("version") or 1)
@@ -134,27 +170,30 @@ def apply_amendment(
             "last_modified_version": to_ver,
         }
         oracles.append(new_orc)
-        after_snapshot: dict | str = {k: new_orc[k] for k in ("name", "detail", "check") if new_orc.get(k) is not None}
+        after_snapshot: dict = {k: new_orc[k] for k in SNAPSHOT_KEYS}
+        needs_review = False
     elif act == "amend":
         if existing is None:
             raise ValueError(f"oracle_id_not_found:{oracle_id}")
-        if not isinstance(after, dict):
-            raise ValueError("amend_requires_after_object")
-        before_snapshot = {k: existing.get(k) for k in ("name", "detail", "check", "status")}
-        for key in ("name", "detail", "check", "kind", "story_code"):
+        if not isinstance(after, dict) or not any(k in after for k in MUTABLE_KEYS):
+            raise ValueError("amend_requires_mutable_fields")
+        before_snapshot = {k: existing.get(k) for k in SNAPSHOT_KEYS}
+        for key in MUTABLE_KEYS:
             if key in after:
-                existing[key] = after[key]
+                existing[key] = after[key] if key == "check" else str(after[key] or "")
         existing["last_modified_version"] = to_ver
-        after_snapshot = {k: existing.get(k) for k in ("name", "detail", "check", "status")}
+        after_snapshot = {k: existing.get(k) for k in SNAPSHOT_KEYS}
+        # Any modification of an existing oracle mechanically requires human sign-off (cannot be bypassed by direction label).
+        needs_review = True
     else:  # deprecate
         if existing is None:
             raise ValueError(f"oracle_id_not_found:{oracle_id}")
-        before_snapshot = {k: existing.get(k) for k in ("name", "detail", "check", "status")}
+        before_snapshot = {k: existing.get(k) for k in SNAPSHOT_KEYS}
         existing["status"] = "deprecated"
         existing["last_modified_version"] = to_ver
-        after_snapshot = {"status": "deprecated"}
+        after_snapshot = {k: existing.get(k) for k in SNAPSHOT_KEYS}
+        needs_review = True
 
-    needs_review = dirn in REVIEW_REQUIRED_DIRECTIONS
     record = {
         "amendment_id": f"AMD-{len(contract['amendments']) + 1:03d}",
         "oracle_id": oracle_id,
@@ -189,19 +228,19 @@ def evaluate_contract_http(
 
     uat_auth = load_uat_auth(uat_auth_file) if uat_auth_file else None
     http_checks = []
-    id_by_name: dict[str, str] = {}
     for orc in contract["oracles"]:
         if orc.get("status") != "active":
             continue
         chk = orc.get("check")
         if isinstance(chk, dict) and chk.get("path"):
-            name = str(chk.get("name") or orc["id"])
-            http_checks.append({**chk, "name": name})
-            id_by_name[name] = orc["id"]
-    rep = replay_qa_plan({"checks": http_checks}, uat_url, uat_auth=uat_auth) if http_checks else {"ok": True, "total": 0, "results": []}
+            http_checks.append({**chk, "name": orc["id"]})
+    if not http_checks:
+        rep = {"ok": False, "total": 0, "results": []}
+    else:
+        rep = replay_qa_plan({"checks": http_checks}, uat_url, uat_auth=uat_auth)
     for r in rep.get("results") or []:
-        r["oracle_id"] = id_by_name.get(str(r.get("name") or ""), "")
-    ev = {
+        r["oracle_id"] = str(r.get("name") or "")
+    return {
         "evaluated_at": _now_utc(),
         "contract_version": contract["version"],
         "uat_url": uat_url,
@@ -210,8 +249,6 @@ def evaluate_contract_http(
         "total": rep["total"],
         "results": rep["results"],
     }
-    contract.setdefault("evaluations", []).append(ev)
-    return ev
 
 
 def _render_pre_spec(contract: dict) -> dict:
@@ -224,6 +261,8 @@ def _render_pre_spec(contract: dict) -> dict:
             {"label": f"{len(contract['stories'])} Stories · {len(contract['oracles'])} Expected Oracles", "tone": ""},
             {"label": f"UAT: {contract.get('uat_url') or 'sov-apps'}", "tone": "ok"},
         ],
+        "overview": contract.get("overview") or {},
+        "diagrams": contract.get("diagrams") or [],
         "screens": contract.get("screens") or [],
         "stories": contract.get("stories") or [],
         "oracle_checks": [
@@ -243,28 +282,45 @@ def _render_after_action_spec(
     stories_override: list[dict] | None = None,
     extra_callouts: list[dict] | None = None,
 ) -> dict:
+    cur_ver = int(contract.get("version") or 1)
     latest_eval = (contract.get("evaluations") or [None])[-1]
-    res_by_id = {str(r.get("oracle_id") or ""): r for r in ((latest_eval or {}).get("results") or [])}
+    eval_fresh = isinstance(latest_eval, dict) and latest_eval.get("contract_version") == cur_ver
+    res_by_id = {str(r.get("oracle_id") or ""): r for r in ((latest_eval or {}).get("results") or [])} if eval_fresh else {}
+
+    extra_by_prefix = {str(c.get("oracle_id") or ""): c for c in (extra_checks or []) if c.get("oracle_id")}
     checks = []
     for orc in contract["oracles"]:
         oid = orc["id"]
-        st = orc.get("status")
-        if st == "deprecated":
-            checks.append({"name": f"{oid} · {orc['name']} (DEPRECATED)", "detail": orc["detail"], "ok": False})
+        if orc.get("status") == "deprecated":
+            checks.append({"name": f"{oid} · {orc['name']} (DEPRECATED)", "detail": str(orc.get("detail") or ""), "ok": False})
             continue
         ev_r = res_by_id.get(oid)
         if ev_r is not None:
             errs = "; ".join(ev_r.get("errors") or [])
             suffix = f" [HTTP {ev_r.get('status')}]" + (f" ({errs})" if errs else "")
-            checks.append({"name": f"{oid} · {orc['name']}", "detail": orc["detail"] + suffix, "ok": ev_r.get("ok") is True})
-    checks.extend(extra_checks or [])
+            checks.append({"name": f"{oid} · {orc['name']}", "detail": str(orc.get("detail") or "") + suffix, "ok": ev_r.get("ok") is True})
+        elif oid in extra_by_prefix:
+            ec = extra_by_prefix[oid]
+            checks.append({"name": f"{oid} · {orc['name']}", "detail": str(ec.get("detail") or orc.get("detail") or ""), "ok": ec.get("ok") is True})
+        else:
+            stale_note = "STALE (evaluated at older version)" if latest_eval else "NOT EVALUATED"
+            checks.append({"name": f"{oid} · {orc['name']}", "detail": f"{orc.get('detail') or ''} [{stale_note} at v{cur_ver}]", "ok": False})
+
+    for ec in extra_checks or []:
+        if not ec.get("oracle_id"):
+            checks.append(ec)
 
     amendments = contract.get("amendments") or []
-    needs_signoff = sum(1 for a in amendments if a.get("needs_human_review") is True)
+    needs_signoff = sum(
+        1 for a in amendments
+        if (a.get("needs_human_review") is True)
+        or str(a.get("action") or "").lower() in ("amend", "deprecate")
+        or str(a.get("direction") or "").lower() in ("relaxed", "deprecated")
+    )
     passed_count = sum(1 for c in checks if c.get("ok") is True)
     pills = [
         {"label": f"Sprint {contract['sprint_id'][:8]} · After-Action Report", "tone": "ok" if passed_count == len(checks) and checks else "warn"},
-        {"label": f"Living Oracle v1 → v{contract['version']} ({len(amendments)} amendments)", "tone": "warn" if needs_signoff else "ok"},
+        {"label": f"Living Oracle v1 → v{cur_ver} ({len(amendments)} amendments)", "tone": "warn" if needs_signoff else "ok"},
         {"label": f"Checks: {passed_count}/{len(checks)} PASS", "tone": "ok" if passed_count == len(checks) and checks else "bad"},
     ]
     if needs_signoff:
@@ -290,12 +346,11 @@ def _fetch_agile_stories(agile_url: str, token_file: str, sprint_id: str) -> lis
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError):
-        return []
-    return list(data.get("result") or []) if isinstance(data, dict) and data.get("ok") else []
+    with urllib.request.urlopen(req, timeout=15.0) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict) or not data.get("ok"):
+        raise RuntimeError("agile_list_sprint_stories_failed")
+    return list(data.get("result") or [])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -306,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--seed", required=True, help="Seed JSON with program, sprint_id, title, subtitle, stories, oracles, screens")
     p_init.add_argument("--contract-out", required=True)
     p_init.add_argument("--html-out", required=True)
+    p_init.add_argument("--overwrite", action="store_true", help="Explicitly overwrite an existing contract file")
     p_init.add_argument("--agile-url", default="http://127.0.0.1:18780")
     p_init.add_argument("--agile-token-file")
 
@@ -334,40 +390,47 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "init":
+        cpath = Path(args.contract_out)
         seed = json.loads(Path(args.seed).read_text(encoding="utf-8"))
         stories = seed.get("stories") or []
         if not stories and args.agile_token_file and seed.get("sprint_id"):
             raw_stories = _fetch_agile_stories(args.agile_url, args.agile_token_file, seed["sprint_id"])
-            stories = [{"code": s["id"][:8], "title": s.get("title", ""), "status": s.get("status", "planned"), "pr_sha": "-"} for s in raw_stories]
+            stories = [{"code": str(s.get("id") or "")[:8], "title": str(s.get("title") or ""), "status": str(s.get("status") or "planned"), "pr_sha": "-"} for s in raw_stories]
         contract = init_contract(
             program=seed["program"], sprint_id=seed["sprint_id"], title=seed["title"],
             subtitle=seed.get("subtitle", ""), stories=stories, oracles=seed.get("oracles") or [],
+            overview=seed.get("overview"), diagrams=seed.get("diagrams"),
             screens=seed.get("screens") or [], callouts=seed.get("callouts") or [], uat_url=seed.get("uat_url", ""),
         )
-        _atomic_write_json(Path(args.contract_out), contract)
-        out_html = Path(args.html_out)
-        out_html.parent.mkdir(parents=True, exist_ok=True)
-        out_html.write_text(render_bundle(_render_pre_spec(contract)), encoding="utf-8")
+        with _contract_lock(cpath):
+            if cpath.exists() and not args.overwrite:
+                raise FileExistsError(f"contract_already_exists:{cpath}")
+            _atomic_write_json(cpath, contract)
+        _atomic_write_text(Path(args.html_out), render_bundle(_render_pre_spec(contract)))
         print(json.dumps({"ok": True, "contract": args.contract_out, "html": args.html_out, "version": contract["version"], "oracles": len(contract["oracles"])}))
         return 0
 
     if args.cmd == "amend":
         cpath = Path(args.contract)
-        contract = load_contract(cpath)
         after = json.loads(args.after_json) if args.after_json else None
-        rec = apply_amendment(
-            contract, oracle_id=args.oracle_id, action=args.action, direction=args.direction,
-            reason=args.reason, evidence=args.evidence, after=after, proposed_by=args.proposed_by, sha=args.sha,
-        )
-        _atomic_write_json(cpath, contract)
+        with _contract_lock(cpath):
+            contract = load_contract(cpath)
+            rec = apply_amendment(
+                contract, oracle_id=args.oracle_id, action=args.action, direction=args.direction,
+                reason=args.reason, evidence=args.evidence, after=after, proposed_by=args.proposed_by, sha=args.sha,
+            )
+            _atomic_write_json(cpath, contract)
         print(json.dumps({"ok": True, "version": contract["version"], "amendment": rec}, indent=2))
         return 0
 
     if args.cmd == "evaluate":
         cpath = Path(args.contract)
-        contract = load_contract(cpath)
-        ev = evaluate_contract_http(contract, uat_url=args.uat_url, uat_auth_file=args.uat_auth_file, sha=args.sha)
-        _atomic_write_json(cpath, contract)
+        snapshot = load_contract(cpath)
+        ev = evaluate_contract_http(snapshot, uat_url=args.uat_url, uat_auth_file=args.uat_auth_file, sha=args.sha)
+        with _contract_lock(cpath):
+            latest = load_contract(cpath)
+            latest.setdefault("evaluations", []).append(ev)
+            _atomic_write_json(cpath, latest)
         print(json.dumps(ev, indent=2))
         return 0 if ev["ok"] else 1
 
@@ -382,9 +445,7 @@ def main(argv: list[str] | None = None) -> int:
         extra_callouts=extra.get("callouts"),
     )
     ev_root = Path(args.evidence_root) if args.evidence_root else None
-    out_html = Path(args.html_out)
-    out_html.parent.mkdir(parents=True, exist_ok=True)
-    out_html.write_text(render_bundle(spec, evidence_root=ev_root), encoding="utf-8")
+    _atomic_write_text(Path(args.html_out), render_bundle(spec, evidence_root=ev_root))
     print(json.dumps({"ok": True, "html": args.html_out, "version": contract["version"], "amendments": len(contract["amendments"])}))
     return 0
 

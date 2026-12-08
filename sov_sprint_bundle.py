@@ -135,6 +135,37 @@ def render_bundle(spec: dict, *, evidence_root: Path | None = None) -> str:
 
     sections: list[str] = []
 
+    overview = spec.get("overview")
+    if isinstance(overview, dict) and (overview.get("summary") or overview.get("highlights")):
+        hl_cards = "".join(
+            f'<div class="card"><div class="eyebrow">{_esc(h.get("story"))}</div>'
+            f'<h3 style="margin-top:4px">{_esc(h.get("headline"))}</h3>'
+            f'<p class="muted" style="margin:0">{_esc(h.get("plain_english"))}</p></div>'
+            for h in (overview.get("highlights") or [])
+        )
+        summary_p = f'<p style="font-size:15px;margin:0 0 14px">{_esc(overview.get("summary"))}</p>' if overview.get("summary") else ""
+        sections.append(f'<h2>In Plain English: What This Sprint Does</h2>{summary_p}<div class="grid">{hl_cards}</div>')
+
+    diagrams = spec.get("diagrams") or []
+    if diagrams:
+        dcards = []
+        for d in diagrams:
+            svg_doc = html.escape(
+                "<!doctype html><html><head>"
+                "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:\">"
+                "</head><body style='margin:0;background:#131722;display:flex;align-items:center;justify-content:center;min-height:100vh'>"
+                f"{d.get('svg') or ''}</body></html>",
+                quote=True,
+            )
+            h_px = int(d.get("height") or 240)
+            dcards.append(
+                f'<div class="card"><h3>{_esc(d.get("title"))}</h3>'
+                f'<p class="muted" style="margin:0 0 10px">{_esc(d.get("caption"))}</p>'
+                f'<iframe sandbox="" srcdoc="{svg_doc}" title="{_esc(d.get("title"), "Diagram")}" '
+                f'style="width:100%;height:{h_px}px;border:1px solid var(--border);border-radius:8px;background:#131722"></iframe></div>'
+            )
+        sections.append(f'<h2>Visual Architecture &amp; User Flow</h2><div class="grid">{"".join(dcards)}</div>')
+
     screens = spec.get("screens") or []
     if screens:
         if mode == "pre":
@@ -148,7 +179,7 @@ def render_bundle(spec: dict, *, evidence_root: Path | None = None) -> str:
                 caption = _esc(scr.get("caption"))
                 srcdoc = html.escape(
                     "<!doctype html><html><head>"
-                    "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">"
+                    "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:\">"
                     f"</head><body style='margin:0'>{scr.get('mockup_html') or ''}</body></html>",
                     quote=True,
                 )
@@ -218,10 +249,11 @@ def render_bundle(spec: dict, *, evidence_root: Path | None = None) -> str:
     if amendments:
         arows = []
         for am in amendments:
-            direction = str(am.get("direction") or am.get("action") or "amended").lower()
-            needs_review = (am.get("needs_human_review") is True) or direction in ("relaxed", "deprecated")
+            action = str(am.get("action") or "amend").lower()
+            direction = str(am.get("direction") or ("deprecated" if action == "deprecate" else action)).lower()
+            needs_review = (am.get("needs_human_review") is True) or direction in ("relaxed", "deprecated") or action in ("amend", "deprecate")
             tone = "bad" if direction == "deprecated" else ("warn" if needs_review else "ok")
-            flag = '<span class="pill warn">NEEDS SIGN-OFF</span>' if needs_review else '<span class="pill ok">AUTO-TIGHTENED</span>'
+            flag = '<span class="pill warn">NEEDS SIGN-OFF</span>' if needs_review else '<span class="pill ok">ADDED</span>'
             before_txt = json.dumps(am["before"], sort_keys=True) if isinstance(am.get("before"), (dict, list)) else str(am.get("before") or "—")
             after_txt = json.dumps(am["after"], sort_keys=True) if isinstance(am.get("after"), (dict, list)) else str(am.get("after") or "—")
             arows.append(
