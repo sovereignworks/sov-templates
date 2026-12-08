@@ -93,7 +93,8 @@ _JS = """
   if (grid) grid.addEventListener('click', () => document.body.classList.toggle('grid-mode'));
   document.addEventListener('keydown', e => {
     const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
-    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (tag === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return;
     if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); document.body.classList.remove('grid-mode'); show(cur + 1); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); document.body.classList.remove('grid-mode'); show(cur - 1); }
     else if (e.key === 'g' || e.key === 'G') { document.body.classList.toggle('grid-mode'); }
@@ -124,24 +125,28 @@ def _srcdoc(body_html: str, *, bg: str = "#faf8f4", center: bool = False) -> str
     return html.escape(doc, quote=True)
 
 
-def _coerce_cards(raw_cards: Any, *, version: int) -> list[dict[str, Any]]:
+_INT_DEFAULTS = {"diagram_height": 260, "mockup_height": 460}
+
+
+def _card_content(card: dict[str, Any]) -> tuple[str, str, str]:
+    return (str(card.get("tag") or ""), str(card.get("title") or ""), str(card.get("body") or ""))
+
+
+def _coerce_cards(raw_cards: Any, *, version: int, prev_cards: list[dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], bool]:
+    """Validate cards and derive each card's updated_in_version purely by diffing (tag, title, body)."""
     if not isinstance(raw_cards, list):
         raise TypeError("cards_must_be_list")
+    prev_list = prev_cards or []
+    prev_by_content = {_card_content(c): int(c.get("updated_in_version") or 1) for c in prev_list if isinstance(c, dict)}
     out: list[dict[str, Any]] = []
     for c in raw_cards:
         if not isinstance(c, dict):
             raise TypeError("each_card_must_be_object")
-        item: dict[str, Any] = {
-            "tag": str(c.get("tag") or ""),
-            "title": str(c.get("title") or ""),
-            "body": str(c.get("body") or ""),
-        }
-        if bool(c.get("changed")):
-            item["updated_in_version"] = version
-        elif isinstance(c.get("updated_in_version"), int):
-            item["updated_in_version"] = int(c["updated_in_version"])
-        out.append(item)
-    return out
+        key = _card_content(c)
+        card_ver = prev_by_content.get(key, version)
+        out.append({"tag": key[0], "title": key[1], "body": key[2], "updated_in_version": card_ver})
+    changed = [_card_content(c) for c in out] != [_card_content(c) for c in prev_list if isinstance(c, dict)]
+    return out, changed
 
 
 def _coerce_bullets(raw_bullets: Any) -> list[str]:
@@ -156,7 +161,7 @@ def _coerce_int(val: Any, name: str, *, default: int) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
         try:
             coerced = int(val)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"invalid_int_{name}") from exc
     else:
         coerced = val
@@ -224,7 +229,7 @@ def init_deck(seed: dict[str, Any]) -> dict[str, Any]:
             "mvp_tag": str(sl.get("mvp_tag") or ""),
             "status": str(sl.get("status") or "planned"),
             "bullets": _coerce_bullets(sl.get("bullets") or []),
-            "cards": _coerce_cards(sl.get("cards") or [], version=1),
+            "cards": _coerce_cards(sl.get("cards") or [], version=1)[0],
             "diagram_svg": str(sl.get("diagram_svg") or ""),
             "diagram_height": _coerce_int(sl.get("diagram_height"), "diagram_height", default=260),
             "screen_url": str(sl.get("screen_url") or ""),
@@ -314,7 +319,7 @@ def revise_deck(
                     changed_fields.append(k)
         for k in _INT_KEYS:
             if k in patch:
-                new_int = _coerce_int(patch[k], k, default=260)
+                new_int = _coerce_int(patch[k], k, default=_INT_DEFAULTS[k])
                 if target.get(k) != new_int:
                     target[k] = new_int
                     changed_fields.append(k)
@@ -324,14 +329,14 @@ def revise_deck(
                 target["bullets"] = new_b
                 changed_fields.append("bullets")
         if "cards" in patch:
-            new_c = _coerce_cards(patch["cards"], version=new_ver)
-            if target.get("cards") != new_c:
+            new_c, cards_changed = _coerce_cards(patch["cards"], version=new_ver, prev_cards=target.get("cards"))
+            if cards_changed:
                 target["cards"] = new_c
                 changed_fields.append("cards")
+        if patch.get("change_note") and (changed_fields or sid in explicit_change_slides):
+            explicit_notes[sid] = str(patch["change_note"]).strip()
         if changed_fields:
             touched_slides.add(sid)
-            if patch.get("change_note"):
-                explicit_notes[sid] = str(patch["change_note"]).strip()
             if sid not in explicit_change_slides:
                 norm_changes.append({
                     "slide_id": sid, "before": "",

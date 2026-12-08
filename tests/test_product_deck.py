@@ -94,9 +94,20 @@ class TestProductVisionDeck(unittest.TestCase):
                 spd.revise_deck(deck, sprint_label="S2", summary="bad", changes=[], slide_updates={"outline-studio": bad_patch})
             self.assertEqual(json.dumps(deck, sort_keys=True), before_json)
 
-        # No-op patch raises (cannot fabricate fake UPDATED badge)
+        # No-op patch (including re-sending identical cards with caller-supplied changed=True/updated_in_version!) raises
         with self.assertRaises(ValueError):
             spd.revise_deck(deck, sprint_label="S2", summary="noop", changes=[], slide_updates={"outline-studio": {"subtitle": "Organize acts and scenes"}})
+        with self.assertRaises(ValueError):
+            spd.revise_deck(
+                deck, sprint_label="S2", summary="fake card badge", changes=[],
+                slide_updates={"outline-studio": {"cards": [{"tag": "MVP 1", "title": "Plotter", "body": "Acts + Chapters + Scenes", "changed": True, "updated_in_version": 99}]}},
+            )
+
+        # Duplicate slide ID rejected
+        dup_seed = self._sample_seed()
+        dup_seed["slides"].append(dict(dup_seed["slides"][0]))
+        with self.assertRaises(ValueError):
+            spd.init_deck(dup_seed)
 
         # Unknown slide_id in changes[] or non-dict change raises
         with self.assertRaises(ValueError):
