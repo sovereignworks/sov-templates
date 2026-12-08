@@ -6,9 +6,13 @@ import argparse
 import base64
 import html
 import json
+import os
+import stat
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 _CSS = """
 :root {
@@ -49,6 +53,7 @@ pre { background: #0c0f14; border: 1px solid var(--border); padding: 12px; borde
 .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
 .dot.r { background: #f87171; } .dot.y { background: #fbbf24; } .dot.g { background: #34d399; }
 .url-box { background: #0f131d; padding: 3px 10px; border-radius: 6px; margin-left: 8px; flex: 1; font-family: ui-monospace, monospace; color: #94a3b8; }
+iframe.mock-frame { width: 100%; height: 480px; border: 0; display: block; background: var(--paper); }
 .shot img { width: 100%; height: auto; display: block; border-radius: 8px; border: 1px solid var(--border); }
 .check-list { list-style: none; padding: 0; margin: 0; }
 .check-list li { padding: 7px 0; border-bottom: 1px solid var(--border); display: flex; gap: 10px; font-size: 13px; }
@@ -72,33 +77,59 @@ document.querySelectorAll('.tab-group').forEach(group => {
 """
 
 
-def _esc(val: object) -> str:
-    return html.escape(str(val or ""), quote=True)
+def _esc(val: object, default: str = "") -> str:
+    if val is None:
+        return html.escape(default, quote=True)
+    return html.escape(str(val), quote=True)
 
 
-def _embed_image(path: str | Path) -> str:
+def _embed_image(path: str | Path, *, evidence_root: Path | None = None) -> str:
+    """Safely embed a verified PNG/JPEG regular non-symlink image within size/root bounds."""
     p = Path(path)
-    if not p.is_file():
+    if evidence_root is not None:
+        root_res = evidence_root.resolve(strict=True)
+        try:
+            cand_res = p.resolve(strict=True)
+        except OSError:
+            return ""
+        if not cand_res.is_relative_to(root_res):
+            raise PermissionError(f"screenshot_outside_evidence_root:{p.name}")
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
         return ""
-    mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
-    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > _MAX_IMAGE_BYTES:
+            return ""
+        raw = handle.read(_MAX_IMAGE_BYTES + 1)
+    if len(raw) > _MAX_IMAGE_BYTES:
+        return ""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    else:
+        return ""
+    b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
 
 
-def render_bundle(spec: dict) -> str:
+def render_bundle(spec: dict, *, evidence_root: Path | None = None) -> str:
     """Render a self-contained HTML5 pre-sprint explainer or post-sprint expected-vs-actual evidence bundle."""
-    mode = str(spec.get("mode") or "pre").lower()
+    mode = str(spec.get("mode") or "").strip().lower()
+    if mode not in ("pre", "post"):
+        raise ValueError(f"invalid_bundle_mode:{mode!r}")
     eyebrow = "Pre-Sprint Approval Explainer (Intent & Oracle Contract)" if mode == "pre" else "Post-Sprint Evidence Bundle (Expected vs. Actual)"
-    title = _esc(spec.get("title") or "Sprint Bundle")
-    subtitle = _esc(spec.get("subtitle") or "")
+    title = _esc(spec.get("title"), "Sprint Bundle")
+    subtitle = _esc(spec.get("subtitle"))
     pills = "".join(
-        f'<span class="pill {_esc(p.get("tone", ""))}">{_esc(p.get("label", ""))}</span>'
+        f'<span class="pill {_esc(p.get("tone"))}">{_esc(p.get("label"))}</span>'
         for p in (spec.get("pills") or [])
     )
 
     sections: list[str] = []
 
-    # 1. Interactive Mockup / Screen Preview Tabs (Pre-Sprint) or Expected-vs-Actual Gallery (Post-Sprint)
     screens = spec.get("screens") or []
     if screens:
         if mode == "pre":
@@ -107,16 +138,19 @@ def render_bundle(spec: dict) -> str:
             for idx, scr in enumerate(screens):
                 act = " active" if idx == 0 else ""
                 tid = f"scr_{idx}"
-                btns.append(f'<button class="tab-btn{act}" data-tab="{tid}">{_esc(scr.get("name", f"Screen {idx + 1}"))}</button>')
-                url = _esc(scr.get("url", "http://sov-apps:8091/"))
-                caption = _esc(scr.get("caption", ""))
-                mock_html = str(scr.get("mockup_html") or "")
+                btns.append(f'<button class="tab-btn{act}" data-tab="{tid}">{_esc(scr.get("name"), f"Screen {idx + 1}")}</button>')
+                url = _esc(scr.get("url"), "http://sov-apps:8091/")
+                caption = _esc(scr.get("caption"))
+                srcdoc = html.escape(
+                    f"<!doctype html><html><body style='margin:0'>{scr.get('mockup_html') or ''}</body></html>",
+                    quote=True,
+                )
                 panels.append(
                     f'<div class="tab-panel{act}" data-panel="{tid}">'
                     f'<div class="browser-frame"><div class="browser-bar">'
                     f'<span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>'
                     f'<span class="url-box">{url}</span></div>'
-                    f'<div style="padding:0">{mock_html}</div></div>'
+                    f'<iframe class="mock-frame" sandbox="" srcdoc="{srcdoc}" title="{_esc(scr.get("name"), "Preview")}"></iframe></div>'
                     f'<p class="muted" style="margin-top:10px">{caption}</p></div>'
                 )
             sections.append(
@@ -126,31 +160,31 @@ def render_bundle(spec: dict) -> str:
         else:
             cards = []
             for scr in screens:
-                img_uri = _embed_image(scr["screenshot_path"]) if scr.get("screenshot_path") else ""
-                img_block = f'<div class="shot"><img src="{img_uri}" alt="{_esc(scr.get("name", ""))}"></div>' if img_uri else '<p class="muted">(screenshot not captured)</p>'
-                exp_html = f'<p class="muted"><strong>Expected:</strong> {_esc(scr.get("expected", ""))}</p>' if scr.get("expected") else ""
-                act_html = f'<p class="muted"><strong>Actual:</strong> {_esc(scr.get("actual", ""))}</p>' if scr.get("actual") else ""
-                status_cls = "ok" if scr.get("passed", True) else "bad"
-                status_lbl = "PASS" if scr.get("passed", True) else "FAIL"
+                img_uri = _embed_image(scr["screenshot_path"], evidence_root=evidence_root) if scr.get("screenshot_path") else ""
+                img_block = f'<div class="shot"><img src="{img_uri}" alt="{_esc(scr.get("name"))}"></div>' if img_uri else '<p class="muted">(screenshot not captured)</p>'
+                exp_html = f'<p class="muted"><strong>Expected:</strong> {_esc(scr.get("expected"))}</p>' if scr.get("expected") is not None else ""
+                act_html = f'<p class="muted"><strong>Actual:</strong> {_esc(scr.get("actual"))}</p>' if scr.get("actual") is not None else ""
+                passed = (scr.get("passed") is True) and bool(img_uri)
+                status_cls = "ok" if passed else "bad"
+                status_lbl = "PASS" if passed else "FAIL"
                 cards.append(
                     f'<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">'
-                    f'<h3>{_esc(scr.get("name", "Screen"))}</h3><span class="pill {status_cls}">{status_lbl}</span></div>'
+                    f'<h3>{_esc(scr.get("name"), "Screen")}</h3><span class="pill {status_cls}">{status_lbl}</span></div>'
                     f'{img_block}{exp_html}{act_html}</div>'
                 )
             sections.append(f'<h2>Live Playwright Screenshots & Expected vs. Actual</h2><div class="grid-2">{"".join(cards)}</div>')
 
-    # 2. Stories Table
     stories = spec.get("stories") or []
     if stories:
         rows = []
         for st in stories:
             tone = "ok" if st.get("status") in ("verified", "done") else ("warn" if st.get("status") == "planned" else "")
-            extra = _esc(st.get("evidence") or st.get("summary") or "")
+            extra = _esc(st.get("evidence") if st.get("evidence") is not None else st.get("summary"))
             rows.append(
-                f"<tr><td><code>{_esc(st.get('code', ''))}</code></td>"
-                f"<td><strong>{_esc(st.get('title', ''))}</strong><div class='muted'>{extra}</div></td>"
-                f"<td><span class='pill {tone}'>{_esc(st.get('status', ''))}</span></td>"
-                f"<td><code>{_esc(st.get('pr_sha', '-'))}</code></td></tr>"
+                f"<tr><td><code>{_esc(st.get('code'))}</code></td>"
+                f"<td><strong>{_esc(st.get('title'))}</strong><div class='muted'>{extra}</div></td>"
+                f"<td><span class='pill {tone}'>{_esc(st.get('status'))}</span></td>"
+                f"<td><code>{_esc(st.get('pr_sha'), '-')}</code></td></tr>"
             )
         sections.append(
             "<h2>Sprint Stories & Scope</h2>"
@@ -158,7 +192,6 @@ def render_bundle(spec: dict) -> str:
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
 
-    # 3. Expected vs Actual Oracle Contract / Replay Checks
     checks = spec.get("oracle_checks") or []
     if checks:
         items = []
@@ -166,26 +199,26 @@ def render_bundle(spec: dict) -> str:
             if mode == "pre":
                 badge = '<span class="badge-exp">[EXPECTED]</span>'
             else:
-                badge = '<span class="badge-ok">[PASS]</span>' if chk.get("ok", True) else '<span class="badge-bad">[FAIL]</span>'
+                ok_val = chk.get("ok") is True
+                badge = '<span class="badge-ok">[PASS]</span>' if ok_val else '<span class="badge-bad">[FAIL]</span>'
             items.append(
-                f"<li>{badge}<div><strong>{_esc(chk.get('name', ''))}</strong> — {_esc(chk.get('detail', ''))}</div></li>"
+                f"<li>{badge}<div><strong>{_esc(chk.get('name'))}</strong> — {_esc(chk.get('detail'))}</div></li>"
             )
         heading = "Expected Oracle Verification Contract (Post-Sprint Evaluator Checklist)" if mode == "pre" else "Deterministic Gate & Live Oracle Verification Results"
         sections.append(f'<h2>{heading}</h2><div class="card"><ul class="check-list">{"".join(items)}</ul></div>')
 
-    # 4. Statechart / Architecture Notes & Lunduke Findings
     callouts = spec.get("callouts") or []
     if callouts:
         cards = [
-            f'<div class="card"><h3>{_esc(c.get("title", ""))}</h3>'
-            f'<p class="muted">{_esc(c.get("body", ""))}</p>'
-            + (f'<pre>{_esc(c["code"])}</pre>' if c.get("code") else "")
+            f'<div class="card"><h3>{_esc(c.get("title"))}</h3>'
+            f'<p class="muted">{_esc(c.get("body"))}</p>'
+            + (f'<pre>{_esc(c["code"])}</pre>' if c.get("code") is not None else "")
             + "</div>"
             for c in callouts
         ]
         sections.append(f'<h2>Architecture, Statechart & Audit Notes</h2><div class="grid">{"".join(cards)}</div>')
 
-    gen_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    gen_at = _esc(spec.get("generated_at") or datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"))
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -215,11 +248,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-sprint-bundle")
     parser.add_argument("--spec", required=True, help="Input JSON spec describing the pre-sprint or post-sprint bundle")
     parser.add_argument("--out", required=True, help="Output self-contained HTML5 file path")
+    parser.add_argument("--mode", choices=("pre", "post"), help="Optional override for spec mode")
+    parser.add_argument("--evidence-root", help="Optional directory root that all screenshot_path entries must stay inside")
     args = parser.parse_args(argv)
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    if args.mode:
+        spec["mode"] = args.mode
+    ev_root = Path(args.evidence_root) if args.evidence_root else None
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render_bundle(spec), encoding="utf-8")
+    out.write_text(render_bundle(spec, evidence_root=ev_root), encoding="utf-8")
     print(f"WROTE {out} ({out.stat().st_size} bytes)")
     return 0
 
