@@ -124,6 +124,21 @@ class TestLivingOracle(unittest.TestCase):
             apply_amendment(c, oracle_id="ORC-01", action="amend", direction="tightened", reason="", evidence="ev", after={"detail": "x"})
         with self.assertRaises(ValueError):
             apply_amendment(c, oracle_id="ORC-01", action="amend", direction="tightened", reason="why", evidence="", after={"detail": "x"})
+        self.assertEqual(c["version"], 1)
+
+    def test_extra_checks_cannot_override_stale_or_failing_http_oracle_and_deprecate_flags_review(self):
+        c = self._sample_contract()
+        c["evaluations"].append({"contract_version": 1, "ok": False, "total": 1, "results": [{"oracle_id": "ORC-01", "ok": False, "status": 500, "errors": ["boom"]}]})
+        # Add a trivial oracle to bump version to v2 (making v1 eval stale), then attempt extra_checks override on ORC-01 (HTTP).
+        apply_amendment(c, oracle_id="ORC-03", action="add", direction="added", reason="extra", evidence="ev", after={"kind": "http", "name": "Extra", "detail": "d"})
+        a_dep = apply_amendment(c, oracle_id="ORC-02", action="deprecate", direction="deprecated", reason="retired", evidence="ev2")
+        self.assertTrue(a_dep["needs_human_review"])
+        self.assertEqual(c["version"], 3)
+
+        spec = _render_after_action_spec(c, extra_checks=[{"oracle_id": "ORC-01", "detail": "fake pass", "ok": True}])
+        orc1 = next(ch for ch in spec["oracle_checks"] if ch["name"].startswith("ORC-01"))
+        self.assertFalse(orc1["ok"])
+        self.assertIn("STALE", orc1["detail"])
 
 
 if __name__ == "__main__":

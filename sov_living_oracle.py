@@ -38,17 +38,18 @@ def _contract_lock(contract_path: Path):
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -80,8 +81,12 @@ def init_contract(
 ) -> dict:
     """Create a version 1 Living Oracle Contract ready for Pre-Sprint human approval."""
     normalized_oracles = []
+    seen_ids: set[str] = set()
     for idx, orc in enumerate(oracles, 1):
         oid = str(orc.get("id") or f"ORC-{idx:02d}")
+        if oid in seen_ids:
+            raise ValueError(f"duplicate_oracle_id:{oid}")
+        seen_ids.add(oid)
         normalized_oracles.append({
             "id": oid,
             "story_code": str(orc.get("story_code") or ""),
@@ -295,15 +300,16 @@ def _render_after_action_spec(
             checks.append({"name": f"{oid} · {orc['name']} (DEPRECATED)", "detail": str(orc.get("detail") or ""), "ok": False})
             continue
         ev_r = res_by_id.get(oid)
+        is_http_oracle = (orc.get("kind") == "http") or isinstance(orc.get("check"), dict)
         if ev_r is not None:
             errs = "; ".join(ev_r.get("errors") or [])
             suffix = f" [HTTP {ev_r.get('status')}]" + (f" ({errs})" if errs else "")
             checks.append({"name": f"{oid} · {orc['name']}", "detail": str(orc.get("detail") or "") + suffix, "ok": ev_r.get("ok") is True})
-        elif oid in extra_by_prefix:
+        elif (not is_http_oracle) and oid in extra_by_prefix:
             ec = extra_by_prefix[oid]
-            checks.append({"name": f"{oid} · {orc['name']}", "detail": str(ec.get("detail") or orc.get("detail") or ""), "ok": ec.get("ok") is True})
+            checks.append({"name": f"{oid} · {orc['name']} [UI/E2E]", "detail": str(ec.get("detail") or orc.get("detail") or ""), "ok": ec.get("ok") is True})
         else:
-            stale_note = "STALE (evaluated at older version)" if latest_eval else "NOT EVALUATED"
+            stale_note = "STALE (evaluated at older version)" if (latest_eval and not eval_fresh) else "NOT EVALUATED"
             checks.append({"name": f"{oid} · {orc['name']}", "detail": f"{orc.get('detail') or ''} [{stale_note} at v{cur_ver}]", "ok": False})
 
     for ec in extra_checks or []:
