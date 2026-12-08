@@ -22,9 +22,9 @@ SOV_QA_DIR = "/opt/sovworks/sov-qa/current"
 
 def _agile_rpc(url: str, token_file: str, op: str, args: dict) -> dict:
     tok = Path(token_file).read_text(encoding="utf-8").strip()
-    body = json.dumps({"op": op, "args": args}).encode("utf-8")
+    body = json.dumps({"schema_version": 1, "op": op, "args": args}).encode("utf-8")
     req = urllib.request.Request(
-        url.rstrip("/") + "/rpc",
+        url.rstrip("/") + "/v1/rpc",
         data=body,
         headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
         method="POST",
