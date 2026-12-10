@@ -35,7 +35,8 @@ def _common_files(root: Path, *, repo: str, port: int, template: str, verify_cmd
 | No dead code or unused exports | `vulture` / `knip` |
 | Real behavior & invariants across inputs | `pytest`+`Hypothesis` / `vitest`+`fast-check` |
 | Runtime verification & live SHA smoke | `scripts/driver.*` + `scripts/smoke.sh` + `tests/qa_plans/` |
-| Protected paths (`.github/`, `.sovworks/`, `sov-program.toml`, `AGENTS.md`) | `sov_qa.policy` + GitHub rulesets |
+| Anti-gaming AST shape, complexity & canonical style | `ruff format --check` + `complexipy <= 15` + `sov_qa.quality_gate` (`sov_budget.toml`) |
+| Protected paths (`.github/`, `.sovworks/`, `sov-program.toml`, `sov_budget.toml`, `complexipy-snapshot.json`, `AGENTS.md`, `tach.toml`) | `sov_qa.policy` + GitHub rulesets |
 """)
     _write(root, "specs/feature_map.md", f"""# {repo} — User-POV Feature Map
 
@@ -107,12 +108,32 @@ stack = "python-service"
 [commands]
 test = ["./scripts/verify.sh"]
 """)
+    _write(dest, "sov_budget.toml", """schema_version = 1
+mode = "product_auto"
+
+# Universal SOTA anti-gaming shape invariants (auto-scales as new product features are built;
+# protected in sov_qa.policy PROTECTED_EXACT alongside tach.toml and sov-program.toml).
+max_file_statements = 260
+max_func_statements = 65
+max_cognitive_complexity = 15
+max_test_file_lines = 500
+max_test_lines = 5000
+max_inline_blob_lines = 35
+min_clone_statements = 12
+forbid_multi_stmt_lines = true
+enforce_format = true
+exclude_paths = ["scripts"]
+""")
     _write(dest, "pyproject.toml", f"""[tool.ruff]
-line-length = 120
+line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "SIM"]
+select = ["E", "F", "I", "B", "UP", "SIM", "C901"]
+ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
 
 [tool.mutmut]
 paths_to_mutate = ["{pkg}/core.py"]
@@ -120,6 +141,7 @@ tests_dir = ["tests"]
 """)
     _write(dest, "scripts/driver.py", f"""#!/usr/bin/env python3
 \"\"\"Low-token runtime driver CLI for {repo}: exercises live endpoints and emits JSON evidence.\"\"\"
+
 from __future__ import annotations
 
 import json
@@ -157,6 +179,7 @@ depends_on = ["{pkg}.core"]
 """)
     _write(dest, f"{pkg}/__init__.py", '"""Pure core + thin HTTP server."""\n')
     _write(dest, f"{pkg}/core.py", '''"""Pure, strictly typed domain logic (zero I/O imports — enforced by tach)."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -176,6 +199,7 @@ def build_status(identity: ServiceIdentity, *, ok: bool = True) -> dict[str, obj
     return {"service": identity.service, "ok": ok, "sha": identity.sha}
 ''')
     _write(dest, f"{pkg}/server.py", f'''"""Thin HTTP server shell delegating pure logic to {pkg}.core."""
+
 from __future__ import annotations
 
 import json
@@ -236,6 +260,7 @@ if __name__ == "__main__":
     main()
 ''')
     _write(dest, "tests/test_app.py", f'''"""Real HTTP boundary tests + Hypothesis property-based tests."""
+
 from __future__ import annotations
 
 import json
@@ -257,7 +282,9 @@ class TestService(unittest.TestCase):
         nonce=st.text(min_size=1, max_size=32),
         ok=st.booleans(),
     )
-    def test_status_preserves_identity_invariants(self, svc: str, sha: str, nonce: str, ok: bool) -> None:
+    def test_status_preserves_identity_invariants(
+        self, svc: str, sha: str, nonce: str, ok: bool
+    ) -> None:
         ident = ServiceIdentity(service=svc, sha=sha, nonce=nonce)
         status = build_status(ident, ok=ok)
         self.assertEqual(status["service"], svc)
@@ -286,10 +313,12 @@ class TestService(unittest.TestCase):
 set -euo pipefail
 PY="${{SOV_QA_PYTHON:-/opt/sovworks/qa-tools-venv/bin/python}}"
 if [ ! -x "$PY" ]; then PY="python3"; fi
+ruff format --check {pkg} tests
 ruff check {pkg} tests
 pyright {pkg}
 tach check
 vulture {pkg} --min-confidence 80 --ignore-names "do_GET,log_message,main"
+complexipy --isolated --no-ignore --max-complexity-allowed 15 --failed --plain -- {pkg}
 "$PY" -W error -m pytest -q tests
 """, executable=True)
     _write(dest, ".github/workflows/ci.yml", """name: ci
@@ -310,7 +339,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install deterministic QA toolchain
-        run: python3 -m pip install --upgrade ruff pyright vulture tach pytest hypothesis
+        run: python3 -m pip install --upgrade ruff pyright vulture tach complexipy pytest hypothesis
       - name: Run full deterministic verification
         run: SOV_QA_PYTHON=python3 ./scripts/verify.sh
 """)
