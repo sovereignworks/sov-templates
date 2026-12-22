@@ -63,6 +63,54 @@ class TestOneStepProjectBootstrapper(unittest.TestCase):
             self.assertTrue((dest / "specs" / "statechart.md").is_file())
             self.assertTrue(rerun["smoke"]["passed"])
 
+    def test_initial_bootstrap_excludes_preexisting_notes_and_template_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "existing-folder"
+            dest.mkdir(parents=True)
+            pre_agents = "# Preexisting Template AGENTS.md — keep out of initial commit\n"
+            pre_readme = "# Preexisting Local README — keep out of initial commit\n"
+            pre_notes = "synthetic private scratch notes\n"
+            (dest / "AGENTS.md").write_text(pre_agents, encoding="utf-8")
+            (dest / "README.md").write_text(pre_readme, encoding="utf-8")
+            (dest / "notes.txt").write_text(pre_notes, encoding="utf-8")
+
+            first = bootstrap_project(repo="existing-folder", dest_dir=dest, port=8126, run_smoke=False)
+            self.assertTrue(first["git_initialized"])
+            self.assertEqual(first["preserved_files"], ["AGENTS.md"])
+            self.assertIn("scripts/smoke.sh", first["created_files"])
+            self.assertEqual((dest / "AGENTS.md").read_text(encoding="utf-8"), pre_agents)
+            self.assertEqual((dest / "README.md").read_text(encoding="utf-8"), pre_readme)
+            self.assertEqual((dest / "notes.txt").read_text(encoding="utf-8"), pre_notes)
+
+            ls_pre = subprocess.run(
+                ["git", "ls-files", "AGENTS.md", "README.md", "notes.txt"],
+                cwd=dest, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(ls_pre, "")
+            ls_created = subprocess.run(
+                ["git", "ls-files", "scripts/smoke.sh", "existing_folder/server.py"],
+                cwd=dest, capture_output=True, text=True, check=True,
+            ).stdout.splitlines()
+            self.assertEqual(ls_created, ["existing_folder/server.py", "scripts/smoke.sh"])
+
+            # Existing Git working tree (with modified tracked file + untracked note) stays intact on rerun.
+            (dest / "specs" / "architecture.md").write_text("# Local WIP edit\n", encoding="utf-8")
+            (dest / "specs" / "statechart.md").unlink()
+            rerun = bootstrap_project(repo="existing-folder", dest_dir=dest, port=8126, run_smoke=False)
+            self.assertFalse(rerun["git_initialized"])
+            self.assertEqual(rerun["git_head"], first["git_head"])
+            self.assertEqual(rerun["created_files"], ["specs/statechart.md"])
+            self.assertEqual((dest / "specs" / "architecture.md").read_text(encoding="utf-8"), "# Local WIP edit\n")
+            self.assertEqual((dest / "AGENTS.md").read_text(encoding="utf-8"), pre_agents)
+            self.assertEqual((dest / "README.md").read_text(encoding="utf-8"), pre_readme)
+            self.assertEqual((dest / "notes.txt").read_text(encoding="utf-8"), pre_notes)
+            # Rerun on existing git tree does not auto-stage unrelated files or preexisting template files.
+            ls_after = subprocess.run(
+                ["git", "ls-files", "AGENTS.md", "README.md", "notes.txt"],
+                cwd=dest, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(ls_after, "")
+
     def test_validation_rejects_forbidden_repos_and_cli_runs_mock_mode(self) -> None:
         for bad in ("sov-qa", "sov-agent", "sov-templates", "Bad_Slug", "a"):
             with self.assertRaises(ValueError):

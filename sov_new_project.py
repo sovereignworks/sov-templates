@@ -111,14 +111,16 @@ def _git(cwd: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
-def _ensure_local_git(dest_dir: Path, repo: str) -> tuple[bool, str]:
+def _ensure_local_git(dest_dir: Path, repo: str, created: list[str]) -> tuple[bool, str]:
     if (dest_dir / ".git").exists():
         head = _git(dest_dir, "rev-parse", "HEAD") if _has_head(dest_dir) else ""
         return False, head
+    if not created:
+        return False, ""
     _git(dest_dir, "init", "-b", "main")
     _git(dest_dir, "config", "user.name", "SovWorks Bootstrap")
     _git(dest_dir, "config", "user.email", "bootstrap@sovereignworks.local")
-    _git(dest_dir, "add", ".")
+    _git(dest_dir, "add", "--", *created)
     _git(dest_dir, "commit", "-m", f"chore: bootstrap {repo} from sov-templates")
     return True, _git(dest_dir, "rev-parse", "HEAD")
 
@@ -208,7 +210,7 @@ def bootstrap_project(
             sov_init_product.init_ts_web_game(stage, repo=clean_repo, port=clean_port)
         created, preserved = _copy_missing_files(stage, target)
 
-    git_initialized, git_head = _ensure_local_git(target, clean_repo)
+    git_initialized, git_head = _ensure_local_git(target, clean_repo, created)
     smoke_sha = git_head or ("0" * 40)
     smoke_result: dict[str, Any] = {"passed": False, "skipped": True}
     if run_smoke and clean_tpl == "python-service":
